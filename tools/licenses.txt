@@ -1,0 +1,12 @@
+ValoClip uses these programs, which belong to their authors:
+
+FFmpeg (ffmpeg.exe), GNU General Public License version 3
+https://ffmpeg.org, source: https://github.com/FFmpeg/FFmpeg, build: https://www.gyan.dev/ffmpeg/builds
+
+mpv (libmpv-2.dll), GNU General Public License version 2 or later
+https://mpv.io, source: https://github.com/mpv-player/mpv
+
+License texts: https://www.gnu.org/licenses/gpl-3.0.txt and https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+ValoClip isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games
+or anyone officially involved in producing or managing Riot Games properties.
