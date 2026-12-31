@@ -26,6 +26,17 @@ Checked on a real recording (2026-12-29, Breeze Swiftplay, recording started bef
 Two more live matches the same day (Lotus and Split Swiftplay): 8 of 8 checked kills and deaths were within 0.25 s.
 Not checked yet: other modes, recordings of several hours, a paused recording of a real match.
 
+The 7.0 s only holds for Swiftplay. In a Skirmish custom game (2026-12-30) it is about 5.2 s, which put every mark 1.8 s early.
+So the round start is used first: the last `Gameplay started` line with a server time above 0 before each `OnRoundEnded`.
+It is 0.24 s after the round start in the match data (gameTime - roundTime), in 4 Swiftplays and the Skirmish alike:
+
+    offset = median over rounds of (log round start - gameStartMillis - (gameTime - roundTime) - 0.24 s)
+    kill time = gameStartMillis + gameTime + offset
+
+The round end with 7.0 s is only the fallback, for matches saved without round starts whose log is gone.
+
+Match IDs come from the log too: the game fetches `match-details/v1/matches/<id>` itself after every match. The match history is only the fallback.
+
 The log is replaced on every game start; earlier ones are kept as `ShooterGame-backup-*.log`.
 Log times are UTC.
 

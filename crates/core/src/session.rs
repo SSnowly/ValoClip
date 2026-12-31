@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 const ROUND_END_DELAY: f64 = 7.0;
+const ROUND_START_DELAY: f64 = 0.24;
 const SPIKE_TIMER: f64 = 45.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,18 +69,40 @@ fn ms(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.0) / 1000.0
 }
 
-pub fn clock_offset(details: &Value, ends: &[(Timestamp, u32)]) -> Option<f64> {
+fn middle(mut all: Vec<f64>) -> Option<f64> {
+    all.sort_by(f64::total_cmp);
+    all.get(all.len() / 2).copied()
+}
+
+fn offset_from_starts(details: &Value) -> Option<f64> {
+    let zero = Timestamp::from_millisecond(details["matchInfo"]["gameStartMillis"].as_i64()?).ok()?;
+    let starts = round_starts(details);
+    let kills = details["kills"].as_array()?;
+    let found = round_ends(details)
+        .iter()
+        .filter_map(|(end, n)| {
+            let start = starts.iter().rfind(|t| *t < end)?;
+            let k = kills.iter().find(|k| k["round"].as_u64() == Some(*n as u64))?;
+            let began = ms(&k["gameTime"]) - ms(&k["roundTime"]);
+            Some(secs(start.duration_since(zero)) - began - ROUND_START_DELAY)
+        })
+        .collect();
+    middle(found)
+}
+
+fn offset_from_ends(details: &Value) -> Option<f64> {
+    let ends = round_ends(details);
     let start = Timestamp::from_millisecond(details["matchInfo"]["gameStartMillis"].as_i64()?).ok()?;
     let limit = ms(&details["matchInfo"]["gameLengthMillis"]) + 130.0;
     let mut end_of: HashMap<u32, f64> = HashMap::new();
-    for (t, n) in ends {
+    for (t, n) in &ends {
         let s = secs(t.duration_since(start));
         if s > 0.0 && s < limit {
             end_of.entry(*n).or_insert(s);
         }
     }
     let kills = details["kills"].as_array()?;
-    let mut found: Vec<f64> = details["roundResults"]
+    let found: Vec<f64> = details["roundResults"]
         .as_array()?
         .iter()
         .filter_map(|r| {
@@ -97,14 +120,17 @@ pub fn clock_offset(details: &Value, ends: &[(Timestamp, u32)]) -> Option<f64> {
             Some(end - decided - ROUND_END_DELAY)
         })
         .collect();
-    found.sort_by(f64::total_cmp);
-    found.get(found.len() / 2).copied()
+    middle(found)
 }
 
-pub fn place(d: &Value, me: &str, rec: &Recording, ends: &[(Timestamp, u32)], art: &Art) -> Option<Match> {
+pub fn clock_offset(details: &Value) -> Option<f64> {
+    offset_from_starts(details).or_else(|| offset_from_ends(details))
+}
+
+pub fn place(d: &Value, me: &str, rec: &Recording, art: &Art) -> Option<Match> {
     let info = &d["matchInfo"];
     let start = Timestamp::from_millisecond(info["gameStartMillis"].as_i64()?).ok()?;
-    let zero = secs(start.duration_since(rec.start)) + clock_offset(d, ends)?;
+    let zero = secs(start.duration_since(rec.start)) + clock_offset(d)?;
 
     let players: HashMap<&str, &Value> =
         d["players"].as_array()?.iter().filter_map(|p| Some((p["subject"].as_str()?, p))).collect();
@@ -191,9 +217,19 @@ fn saved(id: &str) -> std::path::PathBuf {
     crate::data_dir().join("matches").join(format!("{id}.json"))
 }
 
+fn ended_in(r: &Recording, fetched: Timestamp) -> bool {
+    fetched > r.start && r.stop.is_none_or(|s| fetched < s + SignedDuration::from_mins(5))
+}
+
 pub fn sync(recs: &[Recording], log: &GameLog) -> Result<usize> {
     let riot = Riot::connect(log)?;
     let mut new = 0;
+    for (_, id) in log.matches.iter().filter(|(t, _)| recs.iter().any(|r| ended_in(r, *t))) {
+        if !saved(id).exists() {
+            download(&riot, id, log)?;
+            new += 1;
+        }
+    }
     for h in riot.history()? {
         let start = Timestamp::from_millisecond(h.game_start_time)?;
         let during = recs
@@ -208,9 +244,7 @@ pub fn sync(recs: &[Recording], log: &GameLog) -> Result<usize> {
     Ok(new)
 }
 
-fn download(riot: &Riot, id: &str, log: &GameLog) -> Result<Value> {
-    let mut d = riot.details(id)?;
-    d["me"] = riot.me.clone().into();
+fn add_times(d: &mut Value, log: &GameLog) -> Result<()> {
     let start = Timestamp::from_millisecond(d["matchInfo"]["gameStartMillis"].as_i64().unwrap_or(0))?;
     let len = SignedDuration::from_millis(d["matchInfo"]["gameLengthMillis"].as_i64().unwrap_or(0));
     let ends: Vec<_> = log
@@ -219,6 +253,37 @@ fn download(riot: &Riot, id: &str, log: &GameLog) -> Result<Value> {
         .filter(|(t, _)| *t > start && *t < start + len + SignedDuration::from_secs(130))
         .collect();
     d["roundEnds"] = serde_json::to_value(ends.iter().map(|(t, n)| (t.to_string(), n)).collect::<Vec<_>>())?;
+    let starts: Vec<_> = log
+        .round_starts
+        .iter()
+        .filter(|t| **t > start && **t < start + len + SignedDuration::from_secs(130))
+        .map(|t| t.to_string())
+        .collect();
+    d["roundStarts"] = serde_json::to_value(starts)?;
+    Ok(())
+}
+
+fn add_missing_times(log: &GameLog) -> Result<()> {
+    for f in std::fs::read_dir(saved("x").parent().unwrap()).into_iter().flatten().flatten() {
+        let Ok(mut d) = serde_json::from_slice::<Value>(&std::fs::read(f.path())?) else { continue };
+        if !round_starts(&d).is_empty() {
+            continue;
+        }
+        add_times(&mut d, log)?;
+        if !round_starts(&d).is_empty() && !round_ends(&d).is_empty() {
+            std::fs::write(f.path(), serde_json::to_vec(&d)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn download(riot: &Riot, id: &str, log: &GameLog) -> Result<Value> {
+    let mut d = riot.details(id)?;
+    if !d["players"].as_array().is_some_and(|p| p.iter().any(|p| p["subject"] == *riot.me)) {
+        return Ok(d);
+    }
+    d["me"] = riot.me.clone().into();
+    add_times(&mut d, log)?;
     std::fs::create_dir_all(saved("x").parent().unwrap())?;
     std::fs::write(saved(id), serde_json::to_vec(&d)?)?;
     Ok(d)
@@ -229,21 +294,37 @@ fn round_ends(d: &Value) -> Vec<(Timestamp, u32)> {
     all.into_iter().filter_map(|(t, n)| Some((t.parse().ok()?, n))).collect()
 }
 
+fn round_starts(d: &Value) -> Vec<Timestamp> {
+    let all: Vec<String> = serde_json::from_value(d["roundStarts"].clone()).unwrap_or_default();
+    all.into_iter().filter_map(|t| t.parse().ok()).collect()
+}
+
 pub fn finished(during: Timestamp, art: &Art) -> Result<Option<Match>> {
     let log = gamelog::read_all();
     let riot = Riot::connect(&log)?;
-    let recent = |h: &&crate::riot::HistoryItem| {
-        let before = during.as_millisecond() - h.game_start_time;
-        (-60_000..600_000).contains(&before)
+    let recent = |start: i64| (-60_000..600_000).contains(&(during.as_millisecond() - start));
+    let read = |id: &str| match std::fs::read(saved(id)) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(_) => download(&riot, id, &log),
     };
-    let Some(h) = riot.history()?.iter().find(recent).cloned() else { return Ok(None) };
-    let d = match std::fs::read(saved(&h.id)) {
-        Ok(b) => serde_json::from_slice(&b)?,
-        Err(_) => download(&riot, &h.id, &log)?,
-    };
-    let start = Timestamp::from_millisecond(h.game_start_time)?;
+    let began = |d: &Value| d["matchInfo"]["gameStartMillis"].as_i64().unwrap_or(0);
+    let mut found = None;
+    for (_, id) in log.matches.iter().filter(|(t, _)| *t > during) {
+        let d = read(id)?;
+        if recent(began(&d)) {
+            found = Some(d);
+            break;
+        }
+    }
+    if found.is_none()
+        && let Some(h) = riot.history()?.iter().find(|h| recent(h.game_start_time))
+    {
+        found = Some(read(&h.id)?);
+    }
+    let Some(d) = found else { return Ok(None) };
+    let start = Timestamp::from_millisecond(began(&d))?;
     let whole = Recording { file: Default::default(), start, stop: None, pauses: vec![] };
-    Ok(place(&d, &riot.me, &whole, &round_ends(&d), art))
+    Ok(place(&d, &riot.me, &whole, art))
 }
 
 pub fn sessions(recs: Vec<Recording>, art: &Art) -> Vec<Session> {
@@ -258,7 +339,7 @@ pub fn sessions(recs: Vec<Recording>, art: &Art) -> Vec<Session> {
             let length = recording.length().unwrap_or(f64::MAX);
             let mut placed: Vec<Match> = matches
                 .iter()
-                .filter_map(|d| place(d, d["me"].as_str()?, &recording, &round_ends(d), art))
+                .filter_map(|d| place(d, d["me"].as_str()?, &recording, art))
                 .filter(|m| m.to > 0.0 && m.from < length)
                 .collect();
             for m in &mut placed {
@@ -272,6 +353,27 @@ pub fn sessions(recs: Vec<Recording>, art: &Art) -> Vec<Session> {
 
 pub fn load() -> Result<(Vec<Session>, Option<String>)> {
     let recs = obs::recordings();
-    let problem = sync(&recs, &gamelog::read_all()).err().map(|e| e.to_string());
+    let log = gamelog::read_all();
+    let problem = add_missing_times(&log).and_then(|_| sync(&recs, &log)).err().map(|e| e.to_string());
     Ok((sessions(recs, &Art::load()?), problem))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_starts_work_for_any_round_end_delay() {
+        let mut d = serde_json::json!({
+            "matchInfo": { "gameStartMillis": 1_767_000_000_000i64, "gameLengthMillis": 60_000 },
+            "kills": [{ "round": 0, "gameTime": 30_000, "roundTime": 10_000 }],
+            "roundResults": [{ "roundNum": 0, "roundResultCode": "Elimination" }],
+        });
+        let at = |s: f64| Timestamp::from_millisecond(1_767_000_000_000 + (s * 1000.0) as i64).unwrap().to_string();
+        d["roundEnds"] = serde_json::json!([[at(63.18), 0]]);
+        d["roundStarts"] = serde_json::json!([at(48.24), at(70.0)]);
+        assert!((clock_offset(&d).unwrap() - 28.0).abs() < 0.01);
+        d["roundStarts"] = serde_json::json!([]);
+        assert!((clock_offset(&d).unwrap() - 26.18).abs() < 0.01);
+    }
 }
