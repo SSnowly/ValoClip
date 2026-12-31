@@ -1,5 +1,6 @@
 pub mod art;
 pub mod clips;
+pub mod discord;
 pub mod gamelog;
 pub mod live;
 pub mod obs;

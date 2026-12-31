@@ -283,6 +283,11 @@ impl Editor {
         .detach();
     }
 
+    pub fn doing(&self) -> Option<(String, Option<String>)> {
+        let m = self.session().filter(|_| self.page == Page::Match)?.matches.get(self.game)?;
+        Some((format!("Cutting clips from {}", m.map.name), m.map.picture.clone()))
+    }
+
     fn session(&self) -> Option<&Session> {
         self.sessions.get(self.current)
     }

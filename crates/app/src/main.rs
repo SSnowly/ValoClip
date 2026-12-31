@@ -4,6 +4,7 @@ mod cards;
 mod editor;
 mod export;
 mod player;
+mod presence;
 mod settings;
 mod strip;
 mod ui;
@@ -20,7 +21,8 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use valoclip_core::live::{self, Command, Event, Setup, Status};
+use valoclip_core::art::Item;
+use valoclip_core::live::{self, Card, Command, Event, Setup, Status};
 use valoclip_core::update;
 
 pub struct Live {
@@ -28,6 +30,7 @@ pub struct Live {
     pub status: Status,
     window: Option<WindowHandle<Editor>>,
     pub newer: Option<String>,
+    map: Option<Item>,
 }
 
 impl gpui::Global for Live {}
@@ -117,7 +120,8 @@ fn main() {
         }
         let events = tx.clone();
         let commands = live::watch(setup, move |e| drop(events.unbounded_send(Wake::Live(e))));
-        cx.set_global(Live { commands, status: Status::default(), window: None, newer: None });
+        cx.set_global(Live { commands, status: Status::default(), window: None, newer: None, map: None });
+        presence::follow(cx);
         watch_for_updates(cx);
 
         let menu = Menu::new();
@@ -148,7 +152,16 @@ fn main() {
                 cx.update(|cx| match w {
                     Wake::Open => open(cx),
                     Wake::Quit => cx.quit(),
-                    Wake::Live(Event::Card(Some(c))) => cards::show(c, cx),
+                    Wake::Live(Event::Card(Some(c))) => {
+                        match &c {
+                            Card::Recording { map, .. } => cx.global_mut::<Live>().map = Some(map.clone()),
+                            Card::Ready { .. } | Card::Over { .. } | Card::Result { .. } => {
+                                cx.global_mut::<Live>().map = None
+                            }
+                            Card::Problem { .. } => {}
+                        }
+                        cards::show(c, cx)
+                    }
                     Wake::Live(Event::Card(None)) => cards::close(cx),
                     Wake::Live(Event::Status(s)) => {
                         cx.global_mut::<Live>().status = s;

@@ -123,6 +123,9 @@ impl Editor {
             .child(seconds("End after the kill", set.after, |s, by| s.after = (s.after + by).clamp(1.0, 120.0)))
             .child(title(concat!("ValoClip ", env!("CARGO_PKG_VERSION"))))
             .child(switch("Start with Windows", set.autostart, |s| s.autostart = !s.autostart))
+            .when(crate::presence::id().is_some(), |d| {
+                d.child(switch("Show on Discord", set.discord, |s| s.discord = !s.discord))
+            })
     }
 }
 

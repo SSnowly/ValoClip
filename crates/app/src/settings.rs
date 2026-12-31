@@ -21,6 +21,7 @@ pub struct Settings {
     pub hide_cards: bool,
     pub corner: Corner,
     pub autostart: bool,
+    pub discord: bool,
     pub clip_folder: Option<PathBuf>,
 }
 
@@ -37,6 +38,7 @@ impl Default for Settings {
             hide_cards: true,
             corner: Corner::BottomLeft,
             autostart: false,
+            discord: true,
             clip_folder: None,
         }
     }
